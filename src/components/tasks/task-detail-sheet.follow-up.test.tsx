@@ -27,6 +27,7 @@ const workTaskRetry = vi.fn().mockResolvedValue(undefined)
 const workTaskRequeue = vi.fn().mockResolvedValue(undefined)
 
 vi.mock("@/lib/api", () => ({
+  workTaskGet: vi.fn().mockRejectedValue(new Error("not in this test")),
   workTaskArchive: vi.fn().mockResolvedValue(undefined),
   workTaskCancel: vi.fn().mockResolvedValue(undefined),
   getFolderConversation: vi.fn().mockRejectedValue(new Error("no transcript")),
@@ -240,6 +241,20 @@ describe("task drawer follow-up", () => {
     }
   )
 
+  it("requeues into the canceled session unless the user starts over", async () => {
+    const user = userEvent.setup()
+    mount(task({ status: "canceled", conversation_id: 41 }))
+    await user.click(screen.getByRole("button", { name: /re-?queue/i }))
+    await screen.findByTestId("follow-up-composer")
+    const picker = screen.getByRole("combobox", {
+      name: "Session for the next run",
+    })
+    expect(picker).toHaveTextContent("Continue the canceled session")
+    await user.click(screen.getByRole("button", { name: /^send$/i }))
+    await waitFor(() => expect(workTaskRequeue).toHaveBeenCalledTimes(1))
+    expect(workTaskRequeue).toHaveBeenCalledWith(7, null, [], false, true)
+  })
+
   it("restarts with a null note when the box is left empty", async () => {
     const user = userEvent.setup()
     mount(task({ status: "canceled" }))
@@ -249,7 +264,7 @@ describe("task drawer follow-up", () => {
     // An untouched box is the plain one-click restart it replaced.
     await user.click(screen.getByRole("button", { name: /^send$/i }))
     await waitFor(() => expect(workTaskRequeue).toHaveBeenCalledTimes(1))
-    expect(workTaskRequeue).toHaveBeenCalledWith(7, null, [], false)
+    expect(workTaskRequeue).toHaveBeenCalledWith(7, null, [], false, false)
   })
 
   it("keeps the note box open on a resurrection refusal and waives on the retry", async () => {

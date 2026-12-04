@@ -8,15 +8,18 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use walkdir::WalkDir;
 
+use crate::acp::agent_mentions::ROUTE_FRAME_SEPARATOR;
+use crate::acp::js_text::is_js_whitespace;
 use crate::models::{
     AgentType, ContentBlock, ConversationDetail, ConversationSummary, ImageData, MessageRole,
     MessageTurn, TurnRole, TurnUsage, UnifiedMessage,
 };
 use crate::parsers::{
-    backfill_turn_durations, compute_session_stats, folder_name_from_path,
-    infer_context_window_max_tokens, latest_turn_total_usage_tokens, merge_context_window_stats,
-    relocate_orphaned_tool_results, resolve_patch_line_numbers, structurize_read_tool_output,
-    title_from_user_text, truncate_str, AgentEnv, AgentParser, ParseError,
+    add_unplaced_usage_to_total, add_usage_to_turn_current_at, backfill_turn_durations,
+    compute_session_stats, folder_name_from_path, infer_context_window_max_tokens,
+    latest_turn_total_usage_tokens, merge_context_window_stats, relocate_orphaned_tool_results,
+    resolve_patch_line_numbers, structurize_read_tool_output, title_from_user_text, truncate_str,
+    AgentEnv, AgentParser, ParseError,
 };
 
 /// Resolve the `pi` coding agent's sessions directory, honoring (highest
@@ -308,7 +311,9 @@ fn session_dir_from_settings(agent_dir: &Path, home_dir: Option<&Path>) -> Optio
 /// - `model_change` — `{provider,modelId}`; tracks the latest model.
 /// - `session_info` — `{name}`; the session's display name (preferred title).
 ///   The LAST one wins, matching pi's own `getSessionName()`, so a `/name`
-///   rename is what shows.
+///   rename is what shows — except the name pi-acp (0.0.35+) gives a session
+///   after its first prompt, which is not a name anyone chose (see
+///   [`is_pi_acp_prompt_name`]).
 /// - `compaction` / `branch_summary` / `custom_message` — conversation artifacts
 ///   pi's own TUI renders; surfaced as a compaction divider / system messages.
 /// - `thinking_level_change` / `label` / `custom` / … — metadata that is
@@ -407,6 +412,23 @@ impl PiParser {
         backfill_turn_durations(&mut turns, &[]);
 
         let used_tokens = latest_turn_total_usage_tokens(&turns);
+        // After the window occupancy was read: none of this spend occupied the
+        // active branch's prompt.
+        let mut unplaced = TurnUsage::default();
+        for (at, usage) in &parsed.spend_elsewhere {
+            if !add_usage_to_turn_current_at(&mut turns, *at, usage) {
+                unplaced = TurnUsage {
+                    input_tokens: unplaced.input_tokens.saturating_add(usage.input_tokens),
+                    output_tokens: unplaced.output_tokens.saturating_add(usage.output_tokens),
+                    cache_creation_input_tokens: unplaced
+                        .cache_creation_input_tokens
+                        .saturating_add(usage.cache_creation_input_tokens),
+                    cache_read_input_tokens: unplaced
+                        .cache_read_input_tokens
+                        .saturating_add(usage.cache_read_input_tokens),
+                };
+            }
+        }
         // Ask Pi what the provider declared first; only then guess by name.
         // Self-hosted model ids are absent from the built-in table, so guessing
         // alone drops the context meter entirely.
@@ -416,8 +438,11 @@ impl PiParser {
             parsed.model.as_deref(),
         )
         .or_else(|| infer_context_window_max_tokens(parsed.model.as_deref()));
-        let session_stats =
-            merge_context_window_stats(compute_session_stats(&turns), used_tokens, max_tokens);
+        let session_stats = merge_context_window_stats(
+            add_unplaced_usage_to_total(compute_session_stats(&turns), &unplaced),
+            used_tokens,
+            max_tokens,
+        );
 
         let folder_name = parsed.cwd.as_deref().map(folder_name_from_path);
         let summary = ConversationSummary {
@@ -542,6 +567,9 @@ struct SessionParse {
     message_count: u32,
     /// Number of content-bearing records — decides whether the session is listed.
     content_events: u32,
+    /// Spend no rendered assistant message carries: `(recorded at, usage)`.
+    /// See [`spend_off_the_rendered_path`].
+    spend_elsewhere: Vec<(Option<DateTime<Utc>>, TurnUsage)>,
 }
 
 /// One parsed line of a session file, kept with its original line index so the
@@ -590,7 +618,17 @@ fn parse_session(path: &Path) -> SessionParse {
         sp.cwd = string_field(header, "cwd");
         note_ts(&mut sp, record_iso_ts(header));
     }
-    sp.session_name = session_name(&entries);
+    // An entry with no name only clears one (pi's `getSessionName`).
+    let only_session_info = entries
+        .iter()
+        .filter(|record| record.value.get("type").and_then(Value::as_str) == Some("session_info"))
+        .filter(|record| string_field(&record.value, "name").is_some())
+        .count()
+        == 1;
+    sp.session_name = session_name(&entries).filter(|name| {
+        !first_prompt_message(&entries)
+            .is_some_and(|prompt| is_pi_acp_prompt_name(name, &prompt, only_session_info))
+    });
 
     // Pass 2 — replay the active branch in file order (which IS path order:
     // every entry on the path was appended after its parent).
@@ -624,7 +662,53 @@ fn parse_session(path: &Path) -> SessionParse {
         }
     }
 
+    sp.spend_elsewhere
+        .extend(spend_off_the_rendered_path(&entries, active.as_ref()));
     sp
+}
+
+/// Every spend a session's file records beyond what its rendered assistant
+/// messages carry: `(recorded at, usage)`.
+///
+/// pi's own session total (`getSessionStats`, "aggregates over ALL session
+/// entries … so token/cost totals reflect what was actually billed") sums,
+/// over every entry of the file — not just the active branch:
+///
+/// * each assistant message's `usage` — rendered ones carry theirs, so only
+///   those off the active branch (left by `/tree` or a re-edit) are added;
+/// * `usage` entries (cache warming, or any other `kind`), which pi hides from
+///   the conversation;
+/// * a `compaction`'s or `branch_summary`'s `usage`, what generating the
+///   summary cost;
+/// * a `toolResult`'s `usage`, nested model work a tool did.
+///
+/// codeg counted only the first, and only on the active branch.
+fn spend_off_the_rendered_path(
+    entries: &[SessionRecord],
+    active: Option<&HashSet<usize>>,
+) -> Vec<(Option<DateTime<Utc>>, TurnUsage)> {
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, record)| {
+            let value = &record.value;
+            let usage = match value.get("type").and_then(Value::as_str) {
+                Some("usage" | "compaction" | "branch_summary") => value.get("usage"),
+                Some("message") => {
+                    let message = value.get("message")?;
+                    match message.get("role").and_then(Value::as_str) {
+                        Some("toolResult") => message.get("usage"),
+                        Some("assistant") if !keeps_record(active, index, record) => {
+                            message.get("usage")
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            Some((record_iso_ts(value), usage_from_object(usage)?))
+        })
+        .collect()
 }
 
 /// The session's display name, ported from pi's `getSessionName()`:
@@ -649,6 +733,140 @@ fn session_name(entries: &[SessionRecord]) -> Option<String> {
         .rev()
         .find(|record| record.value.get("type").and_then(Value::as_str) == Some("session_info"))
         .and_then(|record| string_field(&record.value, "name"))
+}
+
+/// How much of a session's first prompt pi-acp names the session after:
+/// `promptToSessionTitle`'s `Array.from(…).slice(0, 80)`, in code points.
+const PI_ACP_PROMPT_TITLE_CHARS: usize = 80;
+
+/// What follows the prompt's text in the message pi records for it, each
+/// starting a line: what pi-acp's `promptToPiMessage` appends for a block that
+/// is not text (a `resource_link`, an embedded `resource`, an `audio` block),
+/// and the notes pi adds after the text for an image it converted, resized
+/// or left out (`conversionHint`, `formatDimensionNote` and the omission
+/// messages of pi's `processImage`), spelled out in full so a mention of a
+/// file named `Image…` is not taken for one.
+const PI_RECORDED_PROMPT_SUFFIXES: [&str; 6] = [
+    "\n[Context] ",
+    "\n[Embedded Context] ",
+    "\n[Audio] ",
+    "\n[Image converted from ",
+    "\n[Image: original ",
+    "\n[Image omitted: ",
+];
+
+/// pi-acp's `promptToSessionTitle` (0.0.35), the name it gives a session it
+/// created when the session's first turn starts (`maybeAutoTitle`, through
+/// pi's `set_session_name`, published as `session_info_update.title` too):
+/// the prompt's text blocks joined with a space, each run of white space
+/// made one space and the ends trimmed (JavaScript's `\s`), then the first
+/// 80 code points. `None` for a prompt with no text, which it leaves unnamed
+/// and names after the next one instead.
+pub(crate) fn pi_acp_prompt_title<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let joined = texts.into_iter().collect::<Vec<_>>().join(" ");
+    let collapsed = joined
+        .split(is_js_whitespace)
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!collapsed.is_empty()).then(|| collapsed.chars().take(PI_ACP_PROMPT_TITLE_CHARS).collect())
+}
+
+/// Whether a prompt whose text is `text` starts with a slash command, which
+/// pi-acp may run itself (`/compact`, `/name`, …: no turn, so no name) or
+/// expand from a prompt file before pi records it. codeg keeps whatever name
+/// pi-acp gives the session after such a prompt — live
+/// (`acp::session_title::PiPromptTitle`) and here alike — since the message
+/// pi records then need not be the text the name was taken from.
+pub(crate) fn is_pi_slash_prompt(text: &str) -> bool {
+    text.trim_start_matches(is_js_whitespace).starts_with('/')
+}
+
+/// The prose of a message pi recorded for a pi-acp prompt: what comes before
+/// the first thing appended to it ([`PI_RECORDED_PROMPT_SUFFIXES`]) and before
+/// codeg's internal frames, which codeg sends as text blocks of their own
+/// after everything the user wrote and opens with a separator it scrubs from
+/// every prompt (`agent_mentions`).
+fn prompt_prose(message: &str) -> &str {
+    let cut = PI_RECORDED_PROMPT_SUFFIXES
+        .iter()
+        .filter_map(|suffix| message.find(suffix))
+        .chain(message.find(ROUTE_FRAME_SEPARATOR))
+        .min()
+        .unwrap_or(message.len());
+    &message[..cut]
+}
+
+/// The text of the message pi recorded for the first prompt pi-acp could name
+/// the session after: the first user message, over every physical entry as
+/// pi-acp's first turn is, with prose in it ([`pi_acp_prompt_title`] skips a
+/// prompt that has none).
+fn first_prompt_message(entries: &[SessionRecord]) -> Option<String> {
+    entries
+        .iter()
+        .filter(|record| record.value.get("type").and_then(Value::as_str) == Some("message"))
+        .filter_map(|record| record.value.get("message"))
+        .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+        .map(|message| user_content_text(message.get("content")))
+        .find(|text| !prompt_prose(text).trim_matches(is_js_whitespace).is_empty())
+}
+
+/// `text` without its white space (JavaScript's `\s`).
+fn without_white_space(text: &str) -> String {
+    text.chars().filter(|c| !is_js_whitespace(*c)).collect()
+}
+
+/// Whether the session's name `name` (trimmed) is the one pi-acp 0.0.35 gave
+/// it after its first prompt, recorded by pi as `first_prompt`, and nobody has
+/// named it since.
+///
+/// That name is the prompt cut to 80 characters with its spacing collapsed,
+/// and with the markdown links codeg writes for a mentioned file left as they
+/// are (and, cut, often half a link), where codeg titles a session by the
+/// same prompt with each link folded to its label and 100 characters kept
+/// ([`title_from_user_text`]). Taken as the session's name it renamed every
+/// pi session after its first turn, the first time to that worse spelling of
+/// the title codeg had already given it. So it is read as no name at all,
+/// and the session keeps the title its first prompt gives it, as before
+/// pi-acp named sessions. A name a user or an extension gives (`/name`, pi's
+/// `setSessionName`) is a name, even one spelling the prompt again.
+///
+/// pi-acp's name is never longer than its 80-character cut, and it names a
+/// session once, and only one pi has not named, so its name is
+/// the session's only `session_info` entry with a name (`only_entry`): any
+/// other, before or after, is a name someone gave.
+///
+/// The name is taken from the prompt's text blocks joined with a space; pi
+/// records them joined with nothing, followed by what pi-acp and pi append
+/// ([`PI_RECORDED_PROMPT_SUFFIXES`]), while codeg's internal frames are text
+/// blocks after everything the user sent. So the two are compared without
+/// their white space: a name running to the 80-character cut is a start of
+/// the recorded prompt, and a shorter one is its whole prose, with the part
+/// of the name from a frame on dropped.
+fn is_pi_acp_prompt_name(name: &str, first_prompt: &str, only_entry: bool) -> bool {
+    let named = name.chars().count();
+    if !only_entry || named > PI_ACP_PROMPT_TITLE_CHARS || is_pi_slash_prompt(first_prompt) {
+        return false;
+    }
+    let recorded = without_white_space(first_prompt);
+    // Trimming can take the space the cut ended on, but nothing more: the
+    // spacing was collapsed first.
+    if (named == PI_ACP_PROMPT_TITLE_CHARS || named + 1 == PI_ACP_PROMPT_TITLE_CHARS)
+        && recorded.starts_with(&without_white_space(name))
+    {
+        return true;
+    }
+    let prose = without_white_space(name.split(ROUTE_FRAME_SEPARATOR).next().unwrap_or(name));
+    if prose.is_empty() {
+        return false;
+    }
+    recorded.strip_prefix(&prose).is_some_and(|rest| {
+        rest.is_empty()
+            || rest.starts_with(ROUTE_FRAME_SEPARATOR)
+            || PI_RECORDED_PROMPT_SUFFIXES
+                .iter()
+                .any(|suffix| rest.starts_with(&without_white_space(suffix)))
+    })
 }
 
 /// A trimmed, non-empty string field, or `None`.
@@ -805,7 +1023,9 @@ fn parse_message_record(sp: &mut SessionParse, value: &Value, ts: DateTime<Utc>,
             }
             sp.content_events += 1;
             sp.message_count += 1;
-            if sp.first_user_text.is_none() && !text.trim().is_empty() {
+            // Like pi-acp's name, the title comes from the first prompt with
+            // prose: not one holding only an attachment or pi's note on an image.
+            if sp.first_user_text.is_none() && !prompt_prose(&text).trim().is_empty() {
                 sp.first_user_text = Some(title_from_user_text(text.trim()));
             }
             let mut blocks = Vec::with_capacity(1 + images.len());
@@ -842,6 +1062,10 @@ fn parse_message_record(sp: &mut SessionParse, value: &Value, ts: DateTime<Utc>,
                 blocks.push(ContentBlock::Text { text: error });
             }
             if blocks.is_empty() {
+                // Nothing to render, but the call was billed all the same.
+                if let Some(usage) = usage_from_object(message.get("usage")) {
+                    sp.spend_elsewhere.push((Some(ts), usage));
+                }
                 return;
             }
             sp.content_events += 1;
@@ -2337,6 +2561,100 @@ mod tests {
         );
     }
 
+    /// Spend counts the way pi's own session total counts it: every entry of
+    /// the file, not just the rendered branch — abandoned replies, `usage`
+    /// entries, summary generation, tools' nested model work, and calls that
+    /// rendered nothing.
+    #[test]
+    fn every_billed_call_in_the_file_counts_as_pi_counts_it() {
+        let id = "spend-0001";
+        let usage = |input: u64| json!({"input":input,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":input});
+        let detail = parse_one(
+            &[
+                header(id),
+                json!({"type":"message","id":"u1","parentId":null,"timestamp":"2026-06-27T10:00:01.000Z",
+                       "message":{"role":"user","content":"first question"}}),
+                json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-06-27T10:00:02.000Z",
+                       "message":{"role":"assistant","model":"m","content":[{"type":"text","text":"first answer"}],"usage":usage(100)}}),
+                // ── abandoned branch off a1 ──────────────────────────────────
+                json!({"type":"message","id":"u2a","parentId":"a1","timestamp":"2026-06-27T10:00:03.000Z",
+                       "message":{"role":"user","content":"abandoned question"}}),
+                json!({"type":"message","id":"a2a","parentId":"u2a","timestamp":"2026-06-27T10:00:04.000Z",
+                       "message":{"role":"assistant","model":"m","content":[{"type":"text","text":"abandoned answer"}],"usage":usage(20)}}),
+                // Cache warming, hidden from the conversation.
+                json!({"type":"usage","id":"w1","parentId":"a1","timestamp":"2026-06-27T10:00:04.500Z",
+                       "kind":"cache_warm","provider":"anthropic","model":"m",
+                       "usage":{"input":0,"output":0,"cacheRead":5000,"cacheWrite":0,"totalTokens":5000}}),
+                // ── the branch the user kept, also off a1 ────────────────────
+                json!({"type":"message","id":"u2b","parentId":"a1","timestamp":"2026-06-27T10:00:05.000Z",
+                       "message":{"role":"user","content":"kept question"}}),
+                json!({"type":"message","id":"a2b","parentId":"u2b","timestamp":"2026-06-27T10:00:06.000Z",
+                       "message":{"role":"assistant","model":"m","usage":usage(13),
+                                  "content":[{"type":"toolCall","id":"c1","name":"classify","arguments":{}}]}}),
+                json!({"type":"message","id":"t1","parentId":"a2b","timestamp":"2026-06-27T10:00:07.000Z",
+                       "message":{"role":"toolResult","toolCallId":"c1","toolName":"classify","isError":false,
+                                  "content":[{"type":"text","text":"done"}],"usage":usage(7)}}),
+                json!({"type":"compaction","id":"k1","parentId":"t1","timestamp":"2026-06-27T10:00:08.000Z",
+                       "summary":"so far","firstKeptEntryId":"u2b","tokensBefore":900,"usage":usage(3)}),
+                // A call that left nothing to render.
+                json!({"type":"message","id":"a3","parentId":"k1","timestamp":"2026-06-27T10:00:09.000Z",
+                       "message":{"role":"assistant","model":"m","content":[],"usage":usage(9)}}),
+                json!({"type":"message","id":"a4","parentId":"a3","timestamp":"2026-06-27T10:00:10.000Z",
+                       "message":{"role":"assistant","model":"m","content":[{"type":"text","text":"kept answer"}],"usage":usage(11)}}),
+            ],
+            id,
+        );
+        assert!(
+            !text_blocks(&detail).iter().any(|t| t.contains("abandoned")),
+            "precondition: the abandoned branch is not rendered"
+        );
+        let total: u64 = detail
+            .turns
+            .iter()
+            .filter_map(|t| t.usage.as_ref())
+            .map(|u| {
+                u.input_tokens
+                    + u.output_tokens
+                    + u.cache_read_input_tokens
+                    + u.cache_creation_input_tokens
+            })
+            .sum();
+        assert_eq!(total, 100 + 20 + 5000 + 13 + 7 + 3 + 9 + 11);
+    }
+
+    /// Rewound to the first prompt with a summary: the summary is the only
+    /// rendered turn and no assistant reply exists to carry the spend, which
+    /// still reaches the session total the stats fall back to.
+    #[test]
+    fn spend_with_no_reply_to_carry_it_lands_in_the_session_total() {
+        let id = "spend-0002";
+        let usage = |input: u64| json!({"input":input,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":input});
+        let detail = parse_one(
+            &[
+                header(id),
+                json!({"type":"message","id":"u1","parentId":null,"timestamp":"2026-06-27T10:00:01.000Z",
+                       "message":{"role":"user","content":"first question"}}),
+                json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-06-27T10:00:02.000Z",
+                       "message":{"role":"assistant","model":"m","content":[{"type":"text","text":"abandoned answer"}],"usage":usage(100)}}),
+                json!({"type":"branch_summary","id":"b1","parentId":null,"timestamp":"2026-06-27T10:00:03.000Z",
+                       "fromId":"a1","summary":"Tried the first approach.","usage":usage(50)}),
+            ],
+            id,
+        );
+        assert!(
+            !detail
+                .turns
+                .iter()
+                .any(|t| matches!(t.role, TurnRole::Assistant)),
+            "precondition: no assistant turn is rendered"
+        );
+        let total = detail
+            .session_stats
+            .and_then(|stats| stats.total_usage)
+            .expect("the spend survives as the session total");
+        assert_eq!(total.input_tokens, 150);
+    }
+
     /// A v1 (pre-tree) session has no `id`/`parentId` at all. There is no leaf to
     /// walk from, so every record is kept in file order — the pruning must never
     /// be able to empty a conversation it cannot analyze.
@@ -2503,6 +2821,344 @@ mod tests {
             detail.summary.title.as_deref(),
             Some("a prompt worth titling"),
             "an emptied name falls back to the first user text, not to the older name"
+        );
+    }
+
+    /// pi-acp's name never runs past 80 characters, and an entry with no name
+    /// before it only clears one: a longer name is a name, and the name after
+    /// a clear is still pi-acp's.
+    #[test]
+    fn pi_acp_prompt_name_bounds() {
+        let prompt = "word ".repeat(40);
+        let long_name: String = prompt.trim().chars().take(94).collect();
+        assert!(long_name.chars().count() > 80 && long_name.ends_with('d'));
+        let id = "bounds-0001";
+        let detail = parse_one(
+            &[
+                header(id),
+                user_message("u1", None, json!(prompt)),
+                session_info("s1", Some("u1"), &long_name),
+            ],
+            id,
+        );
+        assert_eq!(detail.summary.title.as_deref(), Some(long_name.as_str()));
+
+        let id = "bounds-0002";
+        let prompt = "fix [login.ts](file:///Users/demo/app/src/login.ts) flow";
+        let auto = pi_acp_prompt_title([prompt]).expect("prompt has text");
+        let detail = parse_one(
+            &[
+                header(id),
+                session_info("s0", None, ""),
+                user_message("u1", Some("s0"), json!(prompt)),
+                session_info("s1", Some("u1"), &auto),
+            ],
+            id,
+        );
+        assert_eq!(detail.summary.title.as_deref(), Some("fix login.ts flow"));
+
+        // A name longer than the cut is a name, even the whole prompt.
+        let id = "bounds-0003";
+        let prompt = format!(
+            "check [main.rs](file:///Users/demo/app/src-tauri/src/main.rs) {}",
+            "and more ".repeat(5)
+        );
+        let name = prompt.trim();
+        assert!(name.chars().count() > 80);
+        let detail = parse_one(
+            &[
+                header(id),
+                user_message("u1", None, json!(prompt)),
+                session_info("s1", Some("u1"), name),
+            ],
+            id,
+        );
+        assert_eq!(detail.summary.title.as_deref(), Some(name));
+
+        // Only pi's own image notes end the prose: a mention of a file named
+        // `Image…` on the next line is part of it.
+        let id = "bounds-0004";
+        let prompt =
+            "Fix image processing\n[ImageProcessor.ts](file:///Users/demo/app/src/ImageProcessor.ts)";
+        let detail = parse_one(
+            &[
+                header(id),
+                user_message("u1", None, json!(prompt)),
+                session_info("s1", Some("u1"), "Fix image processing"),
+            ],
+            id,
+        );
+        assert_eq!(
+            detail.summary.title.as_deref(),
+            Some("Fix image processing")
+        );
+    }
+
+    /// pi-acp 0.0.35's `promptToSessionTitle`: text blocks joined with a
+    /// space, JavaScript white space collapsed and trimmed, 80 code points.
+    #[test]
+    fn pi_acp_prompt_title_ports_prompt_to_session_title() {
+        assert_eq!(
+            pi_acp_prompt_title(["  fix\n\tthe\u{3000}bug  ", "now\u{FEFF}"]).as_deref(),
+            Some("fix the bug now"),
+            "blocks are joined with a space and every JavaScript `\\s` run collapses"
+        );
+        assert_eq!(pi_acp_prompt_title([" \n "]), None);
+        assert_eq!(pi_acp_prompt_title(Vec::<&str>::new()), None);
+        // U+0085 is not JavaScript white space, so it is kept.
+        assert_eq!(
+            pi_acp_prompt_title(["a\u{85}b"]).as_deref(),
+            Some("a\u{85}b")
+        );
+        // Code points, not bytes or UTF-16 units: 81 emoji keep 80.
+        let emoji = "😀".repeat(81);
+        assert_eq!(
+            pi_acp_prompt_title([emoji.as_str()]).map(|t| t.chars().count()),
+            Some(80)
+        );
+        // A cut can end on the space it collapsed to; pi trims what it stores.
+        let words = format!("{} tail", "x".repeat(79));
+        assert_eq!(
+            pi_acp_prompt_title([words.as_str()]),
+            Some(format!("{} ", "x".repeat(79)))
+        );
+    }
+
+    fn user_message(id: &str, parent: Option<&str>, content: Value) -> Value {
+        json!({"type":"message","id":id,"parentId":parent,"timestamp":"2026-06-27T10:00:01.000Z",
+               "message":{"role":"user","content":content}})
+    }
+
+    fn session_info(id: &str, parent: Option<&str>, name: &str) -> Value {
+        json!({"type":"session_info","id":id,"parentId":parent,
+               "timestamp":"2026-06-27T10:00:02.000Z","name":name})
+    }
+
+    /// The name pi-acp 0.0.35 stores for a session after its first prompt
+    /// (the prompt collapsed and cut to 80 characters, a mentioned file's link
+    /// left raw and cut in half) is not the session's name: the title stays
+    /// the one the first prompt gives it, the link folded to its label.
+    #[test]
+    fn pi_acp_first_prompt_name_is_not_a_name() {
+        let id = "auto-name-0001";
+        let prompt = "帮我看看为什么应用一启动就崩溃了，怀疑和配置加载有关，相关代码在 [main.rs](file:///Users/demo/app/src-tauri/src/main.rs) 里，\n顺便看看日志";
+        let auto = pi_acp_prompt_title([prompt]).expect("prompt has text");
+        assert!(
+            auto.contains("[main.rs](file:///") && !auto.contains("main.rs) "),
+            "the fixture's name really is a cut, unfolded spelling: {auto}"
+        );
+        // pi-acp names the session at turn start, so the entry can land on
+        // either side of the prompt's message.
+        for records in [
+            vec![
+                header(id),
+                user_message("u1", None, json!(prompt)),
+                session_info("s1", Some("u1"), auto.trim()),
+            ],
+            vec![
+                header(id),
+                session_info("s1", None, auto.trim()),
+                user_message("u1", Some("s1"), json!([{"type":"text","text":prompt}])),
+            ],
+        ] {
+            let detail = parse_one(&records, id);
+            assert_eq!(
+                detail.summary.title.as_deref(),
+                Some(title_from_user_text(prompt).as_str())
+            );
+        }
+    }
+
+    /// pi records the prompt with a line appended per attachment and codeg's
+    /// internal frames concatenated, while pi-acp named the session after the
+    /// text blocks joined with a space. Both still read as pi-acp's name.
+    #[test]
+    fn pi_acp_first_prompt_name_is_recognized_past_attachments_and_frames() {
+        let id = "auto-name-0002";
+        let prose = "Review the attached notes";
+        let frame = "\u{1e}{\"kind\":\"codeg_internal_assistant_brief\",\"version\":1}\nCodeg assistant profile (authoritative): be brief\u{1e}";
+        let recorded = format!(
+            "{prose}\n[Embedded Context] file:///Users/demo/notes.md (text/markdown)\n# Notes\n- a\n[Context] file:///Users/demo/b.md{frame}"
+        );
+        let auto = pi_acp_prompt_title([prose, frame]).expect("prompt has text");
+        assert!(
+            auto.starts_with("Review the attached notes \u{1e}"),
+            "{auto:?}"
+        );
+        let detail = parse_one(
+            &[
+                header(id),
+                user_message("u1", None, json!([{"type":"text","text":recorded}])),
+                session_info("s1", Some("u1"), auto.trim()),
+            ],
+            id,
+        );
+        assert_eq!(
+            detail.summary.title.as_deref(),
+            Some(title_from_user_text(&recorded).as_str()),
+            "the session keeps the title its first prompt gives it"
+        );
+
+        // A long prompt's name never reaches the attachments: the whole
+        // message gives the same 80 characters.
+        let id = "auto-name-0003";
+        let long = "please ".repeat(20);
+        let recorded = format!("{long}\n[Context] file:///Users/demo/b.md");
+        let auto = pi_acp_prompt_title([long.as_str()]).expect("prompt has text");
+        let detail = parse_one(
+            &[
+                header(id),
+                user_message("u1", None, json!(recorded)),
+                session_info("s1", Some("u1"), auto.trim()),
+            ],
+            id,
+        );
+        assert_eq!(
+            detail.summary.title.as_deref(),
+            Some(title_from_user_text(recorded.trim()).as_str())
+        );
+    }
+
+    /// pi records a prompt's text blocks joined with nothing (codeg's CLI sends
+    /// piped input as a block of its own) and adds a note after the text for
+    /// an image it resized, where pi-acp named the session after the blocks
+    /// joined with a space. Both still read as pi-acp's name.
+    #[test]
+    fn pi_acp_first_prompt_name_is_recognized_past_joins_and_image_notes() {
+        let id = "auto-name-0004";
+        let blocks = ["summarize this log", "error: disk full\nerror: retry"];
+        let recorded = blocks.concat();
+        let auto = pi_acp_prompt_title(blocks).expect("prompt has text");
+        assert_eq!(auto, "summarize this log error: disk full error: retry");
+        let detail = parse_one(
+            &[
+                header(id),
+                user_message("u1", None, json!(recorded)),
+                session_info("s1", Some("u1"), &auto),
+            ],
+            id,
+        );
+        assert_eq!(
+            detail.summary.title.as_deref(),
+            Some(title_from_user_text(&recorded).as_str())
+        );
+
+        let id = "auto-name-0005";
+        let prompt = "why does [app.tsx](file:///Users/demo/app/src/app.tsx) render blank";
+        let recorded = format!(
+            "{prompt}\n\n[Image: original 3024x1964, displayed at 2000x1299. Multiply coordinates by 1.51 to map to original image.]"
+        );
+        let auto = pi_acp_prompt_title([prompt]).expect("prompt has text");
+        let detail = parse_one(
+            &[
+                header(id),
+                user_message(
+                    "u1",
+                    None,
+                    json!([{"type":"text","text":recorded},
+                           {"type":"image","data":"aGk=","mimeType":"image/png"}]),
+                ),
+                session_info("s1", Some("u1"), &auto),
+            ],
+            id,
+        );
+        assert_eq!(
+            detail.summary.title.as_deref(),
+            Some(title_from_user_text(&recorded).as_str())
+        );
+        assert_ne!(detail.summary.title.as_deref(), Some(auto.as_str()));
+    }
+
+    /// A name someone chose stays the title: a `/name` (also when it follows
+    /// pi-acp's name), an extension's name, and the name pi-acp gives after a
+    /// prompt starting with a slash command, whose recorded message (a prompt
+    /// file pi-acp expanded) need not be what the name was taken from.
+    #[test]
+    fn chosen_and_slash_prompt_names_stay_the_title() {
+        let prompt = "fix the login flow";
+        let auto = pi_acp_prompt_title([prompt]).expect("prompt has text");
+
+        let id = "chosen-0001";
+        let detail = parse_one(
+            &[
+                header(id),
+                user_message("u1", None, json!(prompt)),
+                session_info("s1", Some("u1"), &auto),
+                session_info("s2", Some("s1"), "Login fix"),
+            ],
+            id,
+        );
+        assert_eq!(detail.summary.title.as_deref(), Some("Login fix"));
+
+        // Naming it after the prompt again, later, is a name too.
+        let id = "chosen-0005";
+        let prompt_with_link = "fix [login.ts](file:///Users/demo/app/src/login.ts) flow";
+        let auto_with_link = pi_acp_prompt_title([prompt_with_link]).expect("prompt has text");
+        let detail = parse_one(
+            &[
+                header(id),
+                user_message("u1", None, json!(prompt_with_link)),
+                session_info("s1", Some("u1"), &auto_with_link),
+                session_info("s2", Some("s1"), "Login fix"),
+                session_info("s3", Some("s2"), &auto_with_link),
+            ],
+            id,
+        );
+        assert_eq!(
+            detail.summary.title.as_deref(),
+            Some(auto_with_link.as_str())
+        );
+
+        let id = "chosen-0002";
+        let detail = parse_one(
+            &[
+                header(id),
+                session_info("s1", None, "fix the login"),
+                user_message("u1", Some("s1"), json!(prompt)),
+            ],
+            id,
+        );
+        assert_eq!(
+            detail.summary.title.as_deref(),
+            Some("fix the login"),
+            "a prefix of the prompt is a name, not pi-acp's cut"
+        );
+
+        let id = "chosen-0003";
+        let detail = parse_one(
+            &[
+                header(id),
+                user_message("u1", None, json!("/review src/app.ts")),
+                session_info("s1", Some("u1"), "/review src/app.ts"),
+            ],
+            id,
+        );
+        assert_eq!(detail.summary.title.as_deref(), Some("/review src/app.ts"));
+
+        // An image-only first prompt names nothing, even with pi's note on the
+        // image; pi-acp names the session after the next prompt, and the
+        // parser titles it by that prompt.
+        let id = "chosen-0004";
+        let auto = auto_with_link;
+        let prompt = prompt_with_link;
+        let detail = parse_one(
+            &[
+                header(id),
+                user_message(
+                    "u1",
+                    None,
+                    json!([{"type":"text","text":"\n\n[Image: original 3024x1964, displayed at 2000x1299. Multiply coordinates by 1.51 to map to original image.]"},
+                           {"type":"image","data":"aGk=","mimeType":"image/png"}]),
+                ),
+                user_message("u2", Some("u1"), json!(prompt)),
+                session_info("s1", Some("u2"), &auto),
+            ],
+            id,
+        );
+        assert_eq!(
+            detail.summary.title.as_deref(),
+            Some("fix login.ts flow"),
+            "the title folds the link the name kept"
         );
     }
 

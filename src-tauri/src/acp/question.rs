@@ -199,6 +199,14 @@ pub trait SessionQuestionAccess: Send + Sync {
         self.register_question(parent_connection_id, questions).await
     }
 
+    /// Stop the connection's running turn the way the user's Stop does
+    /// (`ConnectionManager::cancel`: the agent's `session/cancel` and the
+    /// conversation row's `Cancelled`), for an agent that waits for the turn to
+    /// be cancelled once its question is declined (antigravity-acp 1.5.2).
+    ///
+    /// The default does nothing, for stubs.
+    async fn cancel_turn(&self, _connection_id: &str) {}
+
     /// Cancel a pending question — the companion's tool call was canceled
     /// (peer-close) or the connection is tearing down. Removes it and clears
     /// the card on every client. No-op if it was already answered / gone.
@@ -424,6 +432,25 @@ pub fn validate_specs(specs: &[QuestionSpec]) -> Result<(), String> {
 ///
 /// Output is therefore bounded by the question set's own size, in asked order.
 /// A declined submission yields an empty, `declined: true` outcome.
+/// What stands in for a secret answer anywhere but in the executor's own
+/// tool result.
+pub const REDACTED_SECRET: &str = "•••";
+
+/// The outcome of `answer` as it may be kept and shown: the answers to a
+/// question that asks for a secret (`is_secret`) read [`REDACTED_SECRET`].
+pub fn redacted_outcome(questions: &[QuestionSpec], answer: &QuestionAnswer) -> QuestionOutcome {
+    let mut shown = answer.clone();
+    for item in &mut shown.answers {
+        let secret = questions
+            .iter()
+            .any(|q| q.id == item.question_id && q.is_secret);
+        if secret && !item.labels.is_empty() {
+            item.labels = vec![REDACTED_SECRET.to_string()];
+        }
+    }
+    build_outcome(questions, &shown)
+}
+
 pub fn build_outcome(questions: &[QuestionSpec], answer: &QuestionAnswer) -> QuestionOutcome {
     if answer.declined {
         return QuestionOutcome {
@@ -1000,8 +1027,12 @@ pub struct ElicitationQuestions {
     pub tool_call_id: Option<String>,
     /// codex's `request_user_input_async` (codex-acp 2.6.0, #707): the agent
     /// asked without waiting, and its turn goes on while the form is open.
-    /// codex-acp cancels the form when that turn ends, steers an accepted
-    /// answer into it, and sends nothing for a decline. The form carries no
+    /// codex-acp steers an accepted answer into that turn and sends nothing
+    /// for a decline. Up to 2.10.0 it cancels the form when the turn ends;
+    /// from 2.11.0 the form outlives the turn, and codeg declines it at its
+    /// own `TurnComplete` (`cancel_questions_by_parent`); an answer accepted
+    /// just before that decline, after the adapter's turn ended, starts a new
+    /// turn the adapter owns (no `session/prompt`). The form carries no
     /// `toolCallId`. Read from `_meta.codex.delivery == "async"` for a codex
     /// peer only (see [`ElicitationPeer`]).
     pub async_delivery: bool,
@@ -1416,7 +1447,10 @@ pub fn is_opencode_question_form(raw: &Value) -> bool {
 /// each question and the turn goes on (`core/src/tool/plugin/question.ts`
 /// `toModelContent`). Used where codeg cannot ask the user (the ask feature is
 /// off, another question is already open): a `decline` there would read to
-/// OpenCode as the user DISMISSING the question, which ends the turn.
+/// OpenCode as the user DISMISSING the question, which ends the turn. A codex
+/// async question codeg does not show gets it too: codex-acp sends an answer
+/// with no text nowhere, where from 2.13.0 a `decline` reaches the running
+/// turn as the user's refusal.
 pub fn elicitation_unanswered_response() -> CreateElicitationResponse {
     CreateElicitationResponse::new(ElicitationAction::Accept(ElicitationAcceptAction::new()))
 }
@@ -2045,6 +2079,22 @@ pub fn elicitation_decline_response() -> CreateElicitationResponse {
 /// "cancelled" outcome mapping.
 pub fn elicitation_cancel_response() -> CreateElicitationResponse {
     CreateElicitationResponse::new(ElicitationAction::Cancel)
+}
+
+/// The elicitation reply when codeg drops a question card the user never
+/// answered: it was cancelled, its connection tore down, or an async question
+/// gave way to a newer one. Declined, so codex proceeds with its own judgment —
+/// but an async question (`async_delivery`) is cancelled: from codex-acp
+/// 2.13.0 (#806) the outcome of an async form reaches a turn still running as
+/// its answer text, and nobody declined this one; it went away unanswered
+/// ("The user cancelled the question form without answering."). Once the turn
+/// has ended neither is sent anywhere.
+pub fn dropped_question_response(async_delivery: bool) -> CreateElicitationResponse {
+    if async_delivery {
+        elicitation_cancel_response()
+    } else {
+        elicitation_decline_response()
+    }
 }
 
 /// Build the `raw_input` (questions) for the in-stream `AskQuestionResultCard`
@@ -3764,6 +3814,16 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_async_question_is_cancelled_and_a_blocking_one_declined() {
+        // codex-acp 2.13.0 steers an async form's outcome into the running
+        // turn as its answer; codeg dropping the card is no user's decline.
+        let v = serde_json::to_value(dropped_question_response(true)).unwrap();
+        assert_eq!(v["action"], "cancel");
+        let v = serde_json::to_value(dropped_question_response(false)).unwrap();
+        assert_eq!(v["action"], "decline");
+    }
+
+    #[test]
     fn validate_specs_accepts_well_formed_and_rejects_malformed() {
         // What parse_questions mints passes the request-side re-check.
         let good = parse_questions(&valid_args()).unwrap();
@@ -4279,6 +4339,9 @@ mod tests {
             // Right server, right words, wrong tool — the match is anchored at
             // the END so a longer name cannot borrow it.
             "mcp__codeg-mcp__ask_user_question_twice",
+            // A third-party server named `mcp` whose tool borrows the whole
+            // name: claude-agent-acp 0.109.1+ titles it `<server>: <tool>`.
+            "mcp: codeg-mcp__ask_user_question",
             // …and at the start: a server whose name only ends in codeg-mcp
             // is another one, and so is a server `codeg` whose tool is
             // `mcp_ask_user_question`.
