@@ -1491,6 +1491,19 @@ pub fn infer_context_window_max_tokens(model: Option<&str>) -> Option<u64> {
         }
         return Some(256_000);
     }
+    if normalized.starts_with("glm") {
+        // GLM lane (fork): CodeBuddy's account catalog and the CLI's built-in
+        // zai / zai-coding-cn entries both publish 1M for glm-5.3 /
+        // GLM-5.3-Flash (verified 2026-12). Kept in parity with the Android
+        // client's ContextWindow.kt so the two gauges never disagree.
+        if normalized.starts_with("glm-5.3") {
+            return Some(1_000_000);
+        }
+        if normalized.starts_with("glm-5") || normalized.contains("4.6") {
+            return Some(200_000);
+        }
+        return Some(128_000);
+    }
 
     match normalized.as_str() {
         "gpt-5.2-codex" | "gpt-5.1-codex-max" | "gpt-5.1-codex-mini" | "gpt-5.2" => Some(258_000),

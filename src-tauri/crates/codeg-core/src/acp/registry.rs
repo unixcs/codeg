@@ -10839,9 +10839,15 @@ pub fn get_agent_meta(agent_type: AgentType) -> AcpAgentMeta {
             // (0.116.5).
             // Not measured: whether the official CLI starts a forwarded stdio
             // MCP server.
+            // FORK: 这里刻意不跟随上游升桥。本机全局装的 zcode-acp-server@0.72.0
+            // 是打过本地补丁的（rememberAccountModels / appendAccountCachedModels /
+            // storeStartPlanJwt），账号免费的 GLM-5.3-Flash 靠它出现在模型下拉里；
+            // 上游 0.101.0 的 codingPlanRequestAuthFor 明确拒绝 start-plan 鉴权
+            // （上游 issue #123）。pin 只影响设置页显示与一键安装落点，留在 0.72.0
+            // 才不会有人顺手点升级把补丁冲掉。
             distribution: AgentDistribution::Npx {
-                version: "0.116.5",
-                package: "zcode-acp-server@0.116.5",
+                version: "0.72.0",
+                package: "zcode-acp-server@0.72.0",
                 cmd: "zcode-acp-server",
                 args: &["server"],
                 env: &[],
