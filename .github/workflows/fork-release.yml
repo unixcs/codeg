@@ -42,6 +42,10 @@ concurrency:
 
 env:
   ARTIFACT: codeg-server-linux-x64
+  # release 落地的仓库（更新源）：CI 可以在别的仓库跑（unixcs/codeg 的 Actions
+  # 执行层被卡死，fork 仓库僵屓态），但 release/latest.json 必须发回这个仓库，
+  # 已装机器的更新器才找得到。
+  RELEASE_REPO: unixcs/codeg
 
 jobs:
   sync-and-release:
@@ -74,6 +78,20 @@ jobs:
           echo "$info" | jq -r .notes > /tmp/upstream-notes.md
           echo "Upstream: $(echo "$info" | jq -r .tag)"
 
+      - name: Enlarge swap on the Linux runner
+        # v0.53 起上游把 src-tauri 拆成了 workspace，release 构建内存需求变大：
+        # 16 GB Linux runner 的 4 GB swap 不够，VM 会饿死（上游 release.yml
+        # 同款步骤，见其注释）。
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a
+          sudo rm -f /mnt/swapfile /swapfile
+          sudo fallocate -l 16G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+
       - name: Compute fork build number
         id: forkver
         env:
@@ -91,7 +109,7 @@ jobs:
           # 序号按整条 minor 线累计，而不是按基版本累计：0.41.3 出过 0.41.1001
           # 之后上游发 0.41.4，若重新从 1 数就会再发一版 0.41.1001——已装机器
           # is_newer 判 false，永远看不到这个包（静默停更）。
-          n=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+          n=$(gh api --paginate "repos/${RELEASE_REPO}/releases?per_page=100" \
             --jq '.[].tag_name' | grep -F "${minor}." | grep -cF "+fork." || true)
           n=$((n + 1))
           build=$((1000 + n))
@@ -103,7 +121,7 @@ jobs:
           # Idempotency: a schedule run must not publish a new build every 6h.
           # N is cumulative across the minor line, so the next N never exists;
           # key the skip on the upstream BASE instead.
-          base_has=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+          base_has=$(gh api --paginate "repos/${RELEASE_REPO}/releases?per_page=100" \
             --jq '.[].tag_name' | grep -cF "${base}+fork." || true)
           echo "base_has=$base_has" >> "$GITHUB_OUTPUT"
           echo "Fork version: $forkver (tag ${base}+fork.${n}, build #$n, base releases #$base_has)"
@@ -129,9 +147,10 @@ jobs:
           set -euo pipefail
           # ref 模式（手工移植分支）：树里已是最新上游 + fork 补丁，直接构建，
           # 不做合并也不回写。上游 v0.53 起重置过 git 历史，与旧 fork 线无关，
-          # 自动合并在那个断层上是死路，只能走这条路。
-          if [ -n "${{ inputs.ref }}" ]; then
-            echo "ref-mode: building from ${{ inputs.ref }} as-is"
+          # 自动合并在那个断层上是死路，只能走这条路。repository_dispatch 的
+          # 触发脚本可以带 client_payload.ref 走同一条通道。
+          if [ -n "${{ inputs.ref }}" ] || [ -n "${{ github.event.client_payload.ref }}" ]; then
+            echo "ref-mode: building as-is"
             echo "merged=true" >> "$GITHUB_OUTPUT"
             echo "created=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -324,7 +343,7 @@ jobs:
           # 服务器更新器不读这个字段（它另下 .sig 资产），所以只影响桌面端，
           # 但保持与上游 latest.json 同一约定没有代价。
           SIG=$(tr -d '\n\r' < "dist/${ARTIFACT}.tar.gz.sig")
-          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.forkver.outputs.tag }}/${ARTIFACT}.tar.gz"
+          URL="https://github.com/${RELEASE_REPO}/releases/download/${{ steps.forkver.outputs.tag }}/${ARTIFACT}.tar.gz"
           jq -n --arg v "$VER" --arg s "$SIG" --arg u "$URL" --rawfile n /tmp/upstream-notes.md \
             '{version: $v, notes: $n, pub_date: (now | todateiso8601),
               platforms: {"linux-x86_64": {signature: $s, url: $u}}}' > dist/latest.json
@@ -337,7 +356,7 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "${{ steps.forkver.outputs.tag }}" \
-            --repo "$GITHUB_REPOSITORY" \
+            --repo "$RELEASE_REPO" \
             --title "codeg ${{ steps.forkver.outputs.forkver }} + zcode-pin (fork)" \
             --notes "基于上游 ${{ steps.upstream.outputs.tag }}，含 ZCode 0.72.0 补丁与 fork 更新源。打包 linux-x64 与 linux-arm64。fork 构建号 ${{ steps.forkver.outputs.forkver }}（is_newer 可见，覆盖安装不再被同版本拒绝）。
 
@@ -395,15 +414,15 @@ jobs:
           # [0,41,3] > [0,38,0]，所以基版本优先。
           tag="${{ needs.sync-and-release.outputs.tag }}"
           if [ -z "$tag" ]; then
-            tag=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            tag=$(gh api "repos/${RELEASE_REPO}/releases?per_page=100" \
               --jq '[.[] | select(.tag_name | contains("+fork."))] | sort_by([(.tag_name | split("+fork.")[0] | split(".") | map(tonumber)), (.tag_name | capture("fork\\.(?<n>[0-9]+)$").n | tonumber)]) | last | .tag_name')
           fi
           test -n "$tag"
-          gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+          gh release download "$tag" --repo "$RELEASE_REPO" \
             --pattern latest.json --output /tmp/latest.json --clobber
           ver=$(jq -r .version /tmp/latest.json)
           test -n "$ver"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+          if gh release view "$tag" --repo "$RELEASE_REPO" --json assets \
             --jq '.assets[].name' | grep -qx "${ARTIFACT}.tar.gz"; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "arm64 assets already on $tag — nothing to do."
@@ -512,7 +531,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
-          gh release download "${{ steps.rel.outputs.tag }}" --repo "$GITHUB_REPOSITORY" \
+          gh release download "${{ steps.rel.outputs.tag }}" --repo "$RELEASE_REPO" \
             --pattern codeg-server-linux-x64.tar.gz --output /tmp/x64.tar.gz --clobber
           mkdir -p dist/web-src
           tar xzf /tmp/x64.tar.gz -C dist/web-src --strip-components=1 codeg-server-linux-x64/web
@@ -558,4 +577,4 @@ jobs:
             "dist/${ARTIFACT}.tar.gz" \
             "dist/${ARTIFACT}.tar.gz.sig" \
             "dist/${ARTIFACT}.tar.gz.sha256" \
-            --repo "$GITHUB_REPOSITORY" --clobber
+            --repo "$RELEASE_REPO" --clobber
