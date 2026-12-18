@@ -23,7 +23,7 @@ use crate::update::version::trim_v_prefix;
 /// Tauri-format minisign public key — copied verbatim from
 /// `tauri.conf.json` `plugins.updater.pubkey`. Base64 of the two-line
 /// `minisign.pub` file (`untrusted comment:` + `RW…` key line).
-const TAURI_PUBKEY_B64: &str = "ZFc1MGNuVnpkR1ZrSUdOdmJXMWxiblE2SUcxcGJtbHphV2R1SUhCMVlteHBZeUJyWlhrNklEQkJOa0U1T1RJMlJrUkRNVEUzUlRVS1VsZFViRVk0U0RsS2NHeHhRMjFGVlRORWJ6WTJUV3BWTUVjd1NtRTBkVEIxZFZaMmVpdE9UMUJaVVRSb1owMTFWRkY1WlhWc1VFUUs=";
+const TAURI_PUBKEY_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDBBNkE5OTI2RkRDMTE3RTUKUldUbEY4SDlKcGxxQ21FVTNEbzY2TWpVMEcwSmE0dTB1dVZ2eitOT1BZUTRoZ011VFF5ZXVsUEQK";
 
 /// Decode an outer base64 wrapper into the inner minisign text file.
 fn unwrap_base64(b64: &str) -> Result<String, String> {

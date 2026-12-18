@@ -55,7 +55,7 @@
       }
     },
     "updater": {
-      "pubkey": "ZFc1MGNuVnpkR1ZrSUdOdmJXMWxiblE2SUcxcGJtbHphV2R1SUhCMVlteHBZeUJyWlhrNklEQkJOa0U1T1RJMlJrUkRNVEUzUlRVS1VsZFViRVk0U0RsS2NHeHhRMjFGVlRORWJ6WTJUV3BWTUVjd1NtRTBkVEIxZFZaMmVpdE9UMUJaVVRSb1owMTFWRkY1WlhWc1VFUUs=",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDBBNkE5OTI2RkRDMTE3RTUKUldUbEY4SDlKcGxxQ21FVTNEbzY2TWpVMEcwSmE0dTB1dVZ2eitOT1BZUTRoZ011VFF5ZXVsUEQK",
       "endpoints": [
         "https://github.com/unixcs/codeg/releases/latest/download/latest.json"
       ],
